@@ -7,6 +7,7 @@ use std::process::Command;
 use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Parser};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
@@ -18,6 +19,11 @@ use serde::{Deserialize, Serialize};
 #[command(group(
     ArgGroup::new("relationship")
         .args(["requires", "required_by"])
+        .multiple(false)
+))]
+#[command(group(
+    ArgGroup::new("search_mode")
+        .args(["whole", "regex"])
         .multiple(false)
 ))]
 pub struct Cli {
@@ -39,6 +45,14 @@ pub struct Cli {
     /// Include full Nix store paths in output
     #[arg(short, long)]
     pub path: bool,
+
+    /// Match only a complete package name, version, basename, or store path
+    #[arg(short, long)]
+    pub whole: bool,
+
+    /// Interpret the query as a case-insensitive regular expression
+    #[arg(long)]
+    pub regex: bool,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -96,7 +110,15 @@ impl StorePath {
             self.basename,
             self.path
         )
-        .to_lowercase()
+    }
+
+    fn searchable_fields(&self) -> [&str; 4] {
+        [
+            &self.name,
+            self.version.as_deref().unwrap_or(""),
+            &self.basename,
+            &self.path,
+        ]
     }
 
     fn version_text(&self) -> &str {
@@ -139,10 +161,9 @@ impl StoreGraph {
         }
     }
 
-    fn search(&self, query: &str) -> Vec<&StorePath> {
-        let query = query.to_lowercase();
+    fn search(&self, query: &SearchMode) -> Vec<&StorePath> {
         self.sorted_paths()
-            .filter(|path| path.searchable_text().contains(&query))
+            .filter(|path| query.matches(path))
             .collect()
     }
 
@@ -228,8 +249,9 @@ pub fn run() -> Result<()> {
 }
 
 fn run_with(cli: Cli) -> Result<()> {
+    let query = SearchMode::new(&cli)?;
     let graph = load_current_system_graph()?;
-    let matches = graph.search(&cli.query);
+    let matches = graph.search(&query);
 
     if matches.is_empty() {
         bail!("No installed paths matched '{}'", cli.query);
@@ -265,6 +287,43 @@ fn run_with(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug)]
+enum SearchMode {
+    Contains(String),
+    Whole(String),
+    Regex(Regex),
+}
+
+impl SearchMode {
+    fn new(cli: &Cli) -> Result<Self> {
+        if cli.regex {
+            let regex = RegexBuilder::new(&cli.query)
+                .case_insensitive(true)
+                .build()
+                .with_context(|| format!("invalid regex '{}'", cli.query))?;
+            Ok(Self::Regex(regex))
+        } else if cli.whole {
+            Ok(Self::Whole(cli.query.to_lowercase()))
+        } else {
+            Ok(Self::Contains(cli.query.to_lowercase()))
+        }
+    }
+
+    fn matches(&self, path: &StorePath) -> bool {
+        match self {
+            Self::Contains(query) => path.searchable_text().to_lowercase().contains(query),
+            Self::Whole(query) => path
+                .searchable_fields()
+                .iter()
+                .any(|field| field.to_lowercase() == *query),
+            Self::Regex(regex) => path
+                .searchable_fields()
+                .iter()
+                .any(|field| regex.is_match(field)),
+        }
+    }
 }
 
 fn load_current_system_graph() -> Result<StoreGraph> {
@@ -503,6 +562,44 @@ mod tests {
     }
 
     #[test]
+    fn default_search_matches_substrings() {
+        let graph = search_test_graph();
+        let matches = graph.search(&SearchMode::Contains("gtk4".to_owned()));
+
+        assert_eq!(path_names(matches), vec!["gtk4", "gtk4-layer-shell"]);
+    }
+
+    #[test]
+    fn whole_search_matches_only_complete_fields() {
+        let graph = search_test_graph();
+        let matches = graph.search(&SearchMode::Whole("gtk4".to_owned()));
+
+        assert_eq!(path_names(matches), vec!["gtk4"]);
+    }
+
+    #[test]
+    fn regex_search_matches_paths() -> Result<()> {
+        let graph = search_test_graph();
+        let cli = test_cli("^gtk4(-layer)?-shell$");
+        let matches = graph.search(&SearchMode::new(&Cli { regex: true, ..cli })?);
+
+        assert_eq!(path_names(matches), vec!["gtk4-layer-shell"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_invalid_regex() {
+        let cli = Cli {
+            regex: true,
+            ..test_cli("[")
+        };
+
+        let error = SearchMode::new(&cli).expect_err("invalid regex should fail");
+
+        assert!(error.to_string().contains("invalid regex '['"));
+    }
+
+    #[test]
     fn reads_cached_path_info_for_matching_current_system() -> Result<()> {
         let cache_dir = test_cache_dir("matching-current-system");
         let current_system = Path::new("/nix/store/system-a");
@@ -555,6 +652,44 @@ mod tests {
                     nar_size: Some(1),
                 },
             )]),
+        }
+    }
+
+    fn search_test_graph() -> StoreGraph {
+        StoreGraph::from_path_info(NixPathInfo {
+            store_dir: "/nix/store".to_owned(),
+            info: BTreeMap::from([
+                (
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gtk4-4.22.4".to_owned(),
+                    StorePathInfo {
+                        references: vec![],
+                        nar_size: None,
+                    },
+                ),
+                (
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gtk4-layer-shell-1.1.0".to_owned(),
+                    StorePathInfo {
+                        references: vec![],
+                        nar_size: None,
+                    },
+                ),
+            ]),
+        })
+    }
+
+    fn path_names(paths: Vec<&StorePath>) -> Vec<&str> {
+        paths.into_iter().map(|path| path.name.as_str()).collect()
+    }
+
+    fn test_cli(query: &str) -> Cli {
+        Cli {
+            query: query.to_owned(),
+            requires: false,
+            required_by: false,
+            direct: false,
+            path: false,
+            whole: false,
+            regex: false,
         }
     }
 
