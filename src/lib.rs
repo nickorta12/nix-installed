@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
 
+use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Parser};
-use comfy_table::{Cell, Color, Table, presets::UTF8_FULL};
 use serde::Deserialize;
 
 #[derive(Debug, Parser)]
@@ -32,6 +32,10 @@ pub struct Cli {
     /// Restrict relationship output to direct graph edges
     #[arg(long, requires = "relationship")]
     pub direct: bool,
+
+    /// Include full Nix store paths in output
+    #[arg(short, long)]
+    pub path: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,7 +91,7 @@ impl StorePath {
     }
 
     fn version_text(&self) -> &str {
-        self.version.as_deref().unwrap_or("-")
+        self.version.as_deref().unwrap_or("<none>")
     }
 }
 
@@ -225,7 +229,7 @@ fn run_with(cli: Cli) -> Result<()> {
     let roots: BTreeSet<_> = matches.iter().map(|path| path.basename.clone()).collect();
 
     if cli.requires || cli.required_by {
-        print_table("Matches", matches)?;
+        print_paths("MATCHES", matches, cli.path);
 
         let related = if cli.requires && cli.direct {
             graph.direct_requires(&roots)
@@ -237,16 +241,18 @@ fn run_with(cli: Cli) -> Result<()> {
             graph.transitive_required_by(&roots)
         };
 
+        println!();
+
         let title = match (cli.requires, cli.direct) {
-            (true, true) => "Direct requirements",
-            (true, false) => "Transitive requirements",
-            (false, true) => "Direct reverse requirements",
-            (false, false) => "Transitive reverse requirements",
+            (true, true) => "DIRECT REQUIREMENTS",
+            (true, false) => "TRANSITIVE REQUIREMENTS",
+            (false, true) => "DIRECT REVERSE REQUIREMENTS",
+            (false, false) => "TRANSITIVE REVERSE REQUIREMENTS",
         };
 
-        print_table(title, graph.paths_for(&related))?;
+        print_paths(title, graph.paths_for(&related), cli.path);
     } else {
-        print_table("Matches", matches)?;
+        print_paths("MATCHES", matches, cli.path);
     }
 
     Ok(())
@@ -280,7 +286,7 @@ fn load_current_system_graph() -> Result<StoreGraph> {
     Ok(StoreGraph::from_path_info(path_info))
 }
 
-fn print_table<'a>(title: &str, paths: impl IntoIterator<Item = &'a StorePath>) -> Result<()> {
+fn print_paths<'a>(title: &str, paths: impl IntoIterator<Item = &'a StorePath>, show_path: bool) {
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort_by_key(|path| (&path.name, path.version_text(), &path.path));
 
@@ -288,27 +294,35 @@ fn print_table<'a>(title: &str, paths: impl IntoIterator<Item = &'a StorePath>) 
 
     if paths.is_empty() {
         println!("No related installed paths found");
-        return Ok(());
+        return;
     }
 
-    let mut table = Table::new();
-    table.load_preset(UTF8_FULL);
-    table.set_header(vec![
-        Cell::new("Name"),
-        Cell::new("Version"),
-        Cell::new("Store path"),
-    ]);
+    let name_width = paths.iter().map(|path| path.name.len()).max().unwrap_or(0);
+    let version_width = paths
+        .iter()
+        .map(|path| path.version_text().len())
+        .max()
+        .unwrap_or(0);
 
     for path in paths {
-        table.add_row(vec![
-            Cell::new(path.name.clone()).fg(Color::Cyan),
-            Cell::new(path.version_text()).fg(Color::Magenta),
-            Cell::new(path.path.clone()),
-        ]);
-    }
+        print!(
+            "{:<name_width$}  {}",
+            path.name,
+            colored_version(path.version_text())
+        );
 
-    println!("{table}");
-    Ok(())
+        if show_path {
+            let padding = version_width.saturating_sub(path.version_text().len());
+            print!("{}  {}", " ".repeat(padding), path.path);
+        }
+
+        println!();
+    }
+}
+
+fn colored_version(version: &str) -> String {
+    let style = Style::new().fg_color(Some(AnsiColor::Magenta.into()));
+    format!("{style}{version}{style:#}")
 }
 
 fn split_hash(basename: &str) -> (&str, &str) {
