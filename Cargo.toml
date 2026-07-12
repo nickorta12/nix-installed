@@ -1,0 +1,10 @@
+[package]
+name = "nix-installed"
+version = "0.1.0"
+edition = "2024"
+default-run = "nix-installed"
+description = "Search packages in the current NixOS system closure"
+readme = "README.md"
+license = "MIT"
+
+[dependencies]
