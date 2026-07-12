@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anstyle::{AnsiColor, Style};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Parser};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,19 +41,25 @@ pub struct Cli {
     pub path: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NixPathInfo {
     store_dir: String,
     info: BTreeMap<String, StorePathInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorePathInfo {
     references: Vec<String>,
     #[allow(dead_code)]
     nar_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct CachedPathInfo {
+    current_system: String,
+    path_info: NixPathInfo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -259,15 +268,32 @@ fn run_with(cli: Cli) -> Result<()> {
 }
 
 fn load_current_system_graph() -> Result<StoreGraph> {
+    let path_info = load_current_system_path_info()?;
+
+    Ok(StoreGraph::from_path_info(path_info))
+}
+
+fn load_current_system_path_info() -> Result<NixPathInfo> {
+    let current_system =
+        fs::read_link("/run/current-system").context("failed to read /run/current-system link")?;
+
+    if let Some(cache_dir) = cache_dir() {
+        if let Some(path_info) = read_cached_path_info(&cache_dir, &current_system)? {
+            return Ok(path_info);
+        }
+
+        let path_info = fetch_current_system_path_info(&current_system)?;
+        let _ = write_cached_path_info(&cache_dir, &current_system, &path_info);
+        return Ok(path_info);
+    }
+
+    fetch_current_system_path_info(&current_system)
+}
+
+fn fetch_current_system_path_info(current_system: &Path) -> Result<NixPathInfo> {
     let output = Command::new("nix")
-        .args([
-            "path-info",
-            "-r",
-            "--json",
-            "--json-format",
-            "2",
-            "/run/current-system",
-        ])
+        .args(["path-info", "-r", "--json", "--json-format", "2"])
+        .arg(current_system)
         .output()
         .context("failed to run nix path-info")?;
 
@@ -283,7 +309,70 @@ fn load_current_system_graph() -> Result<StoreGraph> {
     let path_info: NixPathInfo =
         serde_json::from_slice(&output.stdout).context("failed to parse nix path-info JSON")?;
 
-    Ok(StoreGraph::from_path_info(path_info))
+    Ok(path_info)
+}
+
+fn read_cached_path_info(cache_dir: &Path, current_system: &Path) -> Result<Option<NixPathInfo>> {
+    let cache = match fs::read(cache_path(cache_dir)) {
+        Ok(cache) => cache,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("failed to read current system cache"),
+    };
+
+    let cache: CachedPathInfo = match serde_json::from_slice(&cache) {
+        Ok(cache) => cache,
+        Err(_) => return Ok(None),
+    };
+
+    if cache.current_system == cache_key(current_system) {
+        Ok(Some(cache.path_info))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_cached_path_info(
+    cache_dir: &Path,
+    current_system: &Path,
+    path_info: &NixPathInfo,
+) -> Result<()> {
+    fs::create_dir_all(cache_dir).context("failed to create nix-installed cache directory")?;
+
+    let cache = CachedPathInfo {
+        current_system: cache_key(current_system),
+        path_info: NixPathInfo {
+            store_dir: path_info.store_dir.clone(),
+            info: path_info.info.clone(),
+        },
+    };
+    let output = serde_json::to_vec(&cache).context("failed to serialize current system cache")?;
+    let cache_path = cache_path(cache_dir);
+    let temp_path = cache_dir.join("current-system-path-info.json.tmp");
+
+    fs::write(&temp_path, output).context("failed to write current system cache")?;
+    fs::rename(temp_path, cache_path).context("failed to update current system cache")?;
+
+    Ok(())
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .map(|cache_home| cache_home.join("nix-installed"))
+}
+
+fn cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("current-system-path-info.json")
+}
+
+fn cache_key(current_system: &Path) -> String {
+    current_system.as_os_str().to_string_lossy().into_owned()
 }
 
 fn print_paths<'a>(title: &str, paths: impl IntoIterator<Item = &'a StorePath>, show_path: bool) {
@@ -350,6 +439,7 @@ fn split_name_version(package: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parses_plain_package_version() {
@@ -410,5 +500,72 @@ mod tests {
                 "cccccccccccccccccccccccccccccccc-top-1.0".to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn reads_cached_path_info_for_matching_current_system() -> Result<()> {
+        let cache_dir = test_cache_dir("matching-current-system");
+        let current_system = Path::new("/nix/store/system-a");
+        let path_info = test_path_info();
+
+        write_cached_path_info(&cache_dir, current_system, &path_info)?;
+        let cached = read_cached_path_info(&cache_dir, current_system)?;
+
+        assert_eq!(cached, Some(path_info));
+        let _ = fs::remove_dir_all(cache_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_cached_path_info_for_stale_current_system() -> Result<()> {
+        let cache_dir = test_cache_dir("stale-current-system");
+
+        write_cached_path_info(
+            &cache_dir,
+            Path::new("/nix/store/system-a"),
+            &test_path_info(),
+        )?;
+        let cached = read_cached_path_info(&cache_dir, Path::new("/nix/store/system-b"))?;
+
+        assert_eq!(cached, None);
+        let _ = fs::remove_dir_all(cache_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_corrupt_cached_path_info() -> Result<()> {
+        let cache_dir = test_cache_dir("corrupt-cache");
+        fs::create_dir_all(&cache_dir)?;
+        fs::write(cache_path(&cache_dir), "{")?;
+
+        let cached = read_cached_path_info(&cache_dir, Path::new("/nix/store/system-a"))?;
+
+        assert_eq!(cached, None);
+        let _ = fs::remove_dir_all(cache_dir);
+        Ok(())
+    }
+
+    fn test_path_info() -> NixPathInfo {
+        NixPathInfo {
+            store_dir: "/nix/store".to_owned(),
+            info: BTreeMap::from([(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-target-1.0".to_owned(),
+                StorePathInfo {
+                    references: vec![],
+                    nar_size: Some(1),
+                },
+            )]),
+        }
+    }
+
+    fn test_cache_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        env::temp_dir().join(format!(
+            "nix-installed-{name}-{}-{nanos}",
+            std::process::id()
+        ))
     }
 }
